@@ -37,8 +37,10 @@ execution. Claude Code only talks to the model. It never runs tools itself.
 
 ## Installation
 
+This fork adds signed checkpoints for [pi-native-compaction](https://github.com/zenworr/pi-native-compaction). Install it **instead of** [upstream](https://github.com/earendil-works/pi-claude-code), not alongside it. Without the compaction extension, Pi still handles summaries as usual.
+
 ```sh
-pi install https://github.com/earendil-works/pi-claude-code
+pi install git:github.com/zenworr/pi-claude-code@pi-package
 ```
 
 Then pick a model from the **Claude Code Subscription (Experimental)** provider

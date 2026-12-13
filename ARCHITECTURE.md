@@ -99,6 +99,17 @@ tool execution. In particular, it:
 - ties cancellation to the active upstream socket as well as the Claude Code
   process.
 
+## On-demand compaction
+
+Check `modelRegistry.getRegisteredNativeProvider("claude-code")?.supportsSignedCompaction`
+before requesting a summary. Pi's `onPayload` hook receives `{ api: "claude-code-stream-json", frames }` before launch.
+Return the payload with `compaction: { type: "summarize" }` to summarize the supplied
+history in a separate worker. The final frame must still be a user or tool result.
+The reply contains summary text, `rawStopReason: "compaction"` and the complete
+signed block in the `claude-code.compaction` diagnostic's `details.block`. To replay,
+replace the summarized history with that block as `frames[0].message.content[0]`.
+Pi owns scheduling, storage and selection of the history to replace.
+
 ## Tool schemas
 
 Tool schemas are normalized for Claude Code. Nullable variants and schema
