@@ -1,0 +1,83 @@
+name: Sync upstream
+
+on:
+  schedule:
+    - cron: "47 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+env:
+  SOURCE: https://github.com/earendil-works/pi-claude-code.git
+  BRANCH: main
+
+jobs:
+  candidate:
+    if: github.repository == 'zenworr/pi-claude-code' && github.ref == 'refs/heads/pi-package'
+    runs-on: ubuntu-latest
+    outputs:
+      upstream: ${{ steps.merge.outputs.upstream }}
+      tree: ${{ steps.merge.outputs.merged }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Prepare a clean merge, stopping on conflicts or workflow changes
+        id: merge
+        run: |
+          git fetch --no-tags "$SOURCE" "$BRANCH"
+          if git merge-base --is-ancestor FETCH_HEAD HEAD; then exit 0; fi
+          merged=$(git merge-tree --write-tree HEAD FETCH_HEAD) || { echo "$merged"; exit 1; }
+          git diff --exit-code HEAD "$merged" -- .github/workflows/
+          git read-tree -m -u HEAD "$merged"
+          echo "merged=$merged" >> "$GITHUB_OUTPUT"
+          echo "upstream=$(git rev-parse FETCH_HEAD)" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        if: steps.merge.outputs.upstream
+        with:
+          node-version: 24
+      - name: Verify the merged provider on pinned and current Pi
+        if: steps.merge.outputs.upstream
+        run: |
+          npm ci
+          npm run check
+          npm test
+          npm install --no-save @earendil-works/pi-{coding-agent,ai}@latest
+          npm run check
+          npm test
+
+  publish:
+    needs: candidate
+    if: needs.candidate.outputs.upstream
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      # No install, hooks, or project scripts on the write-capable runner.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - name: Reproduce the tested tree without running candidate code
+        env:
+          UPSTREAM: ${{ needs.candidate.outputs.upstream }}
+          TREE: ${{ needs.candidate.outputs.tree }}
+        run: |
+          git fetch --no-tags "$SOURCE" "$BRANCH"
+          test "$(git rev-parse FETCH_HEAD)" = "$UPSTREAM"
+          test "$(git merge-tree --write-tree HEAD FETCH_HEAD)" = "$TREE"
+          git diff --exit-code HEAD "$TREE" -- .github/workflows/
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          revision=$(git commit-tree "$TREE" -p HEAD -p FETCH_HEAD -m "Merge upstream $BRANCH")
+          git push origin "$revision:refs/heads/pi-package"
+      - name: Run CI on the published branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run ci.yml --ref pi-package
