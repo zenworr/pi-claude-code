@@ -110,6 +110,12 @@ signed block in the `claude-code.compaction` diagnostic's `details.block`. To re
 replace the summarized history with that block as `frames[0].message.content[0]`.
 Pi owns scheduling, storage and selection of the history to replace.
 
+Claude Code 2.1.354 drops compaction blocks from its input. The worker sends a
+unique text marker in place of the leading block and keeps the marker across
+warm turns. Before forwarding each request, the relay checks for that exact
+marker once in the first user message and restores the original signed block
+from Pi. A missing or ambiguous marker stops the request.
+
 ## Tool schemas
 
 Tool schemas are normalized for Claude Code. Nullable variants and schema

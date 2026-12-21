@@ -5,7 +5,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { normalizeContext } from "@earendil-works/pi-ai";
+import { closeClaudeProcesses, runClaudeRequest } from "../src/claude-cli.ts";
 import { CLAUDE_CODE_MODELS } from "../src/model-catalog.ts";
+import type { NativeFrame } from "../src/native-types.ts";
 import { streamClaudeCode, type ClaudeCodePayload } from "../src/stream.ts";
 import { TurnRelay } from "../src/turn-relay.ts";
 
@@ -15,7 +17,7 @@ const usage = { input_tokens: 0, output_tokens: 0 };
 const iterations = [{ type: "compaction", input_tokens: 60, output_tokens: 532,
   cache_creation_input_tokens: 837, cache_read_input_tokens: 21, cache_creation: { ephemeral_1h_input_tokens: 7 } }];
 
-// Read settings and send a single request to the provider's turn relay like the real CLI.
+// Like Claude Code 2.1.354, discard compaction blocks before sending user messages.
 const fakeClaude = `#!/usr/bin/env node
 import { readFileSync } from "node:fs";
 import { createInterface } from "node:readline";
@@ -25,11 +27,26 @@ if (process.argv.includes("auth")) {
   process.exit(0);
 }
 const settings = JSON.parse(readFileSync(process.argv[process.argv.indexOf("--settings") + 1], "utf8"));
+const messages = [];
 for await (const line of createInterface({input: process.stdin})) {
   const frame = JSON.parse(line);
-  const body = {...JSON.parse(settings.env.CLAUDE_CODE_EXTRA_BODY), messages: [frame.message]};
+  const message = frame.message;
+  message.content = message.content.filter(b => b.type !== 'compaction');
+  if (!messages.length) {
+    if (process.env.CASE === 'missing') message.content.shift();
+    if (process.env.CASE === 'ambiguous') message.content.unshift(message.content[0]);
+    message.content.unshift({type: 'text', text: 'CLI reminder'});
+  }
+  messages.push(message);
+  if (frame.shouldQuery === false) {
+    send({type: 'result', num_turns: 0});
+    continue;
+  }
+  if (frame.type === 'assistant') continue;
+  const body = {...JSON.parse(settings.env.CLAUDE_CODE_EXTRA_BODY), messages};
   const res = await fetch(process.env.ANTHROPIC_BASE_URL + "/v1/messages", {method: "POST", body: JSON.stringify(body)});
   await res.text();
+  messages.push({role: 'assistant', content: [{type: 'text', text: 'OK'}]});
   send({type: "rate_limit_event", rate_limit_info: {status: "allowed_warning", isUsingOverage: process.env.CASE?.startsWith("overage")}});
   if (process.env.CASE === "overage-exit") process.exit(1);
   const errors = [${JSON.stringify(diagnostic)}];
@@ -71,7 +88,7 @@ test("on-demand compaction and replay use the ordinary Pi stream and relay", asy
   const address = server.address();
   assert.ok(address && typeof address !== "string");
   const start = TurnRelay.prototype.start;
-  t.mock.method(TurnRelay.prototype, "start", function (this: TurnRelay) {
+  const launches = t.mock.method(TurnRelay.prototype, "start", function (this: TurnRelay) {
     Object.assign(this, { upstream: new URL(`http://127.0.0.1:${address.port}`) });
     return start.call(this);
   });
@@ -85,8 +102,9 @@ test("on-demand compaction and replay use the ordinary Pi stream and relay", asy
         assert.equal(target, model);
         const payload = raw as ClaudeCodePayload;
         assert.equal(payload.api, "claude-code-stream-json");
-        if (name === "replay") payload.frames[0].message.content = [block, { type: "text", text: "continue" }];
-        else return { ...payload, compaction: { type: "summarize" } };
+        if (["replay", "missing", "ambiguous"].includes(name)) {
+          payload.frames[0].message.content = [block, { type: "text", text: "continue" }];
+        } else return { ...payload, compaction: { type: "summarize" } };
       },
     });
   }
@@ -108,8 +126,41 @@ test("on-demand compaction and replay use the ordinary Pi stream and relay", asy
   const replay = await run("replay").result();
   assert.equal(replay.stopReason, "stop", replay.errorMessage);
   assert.equal(request!.compaction, undefined);
-  assert.deepEqual(request!.messages[0].content[0], block);
+  assert.deepEqual(request!.messages[0].content, [block, { type: "text", text: "continue" }]);
   assert.match(beta!, /compact-2026-09-04/);
+
+  const previous = request!;
+  for (const name of ["missing", "ambiguous"]) {
+    const failed = await run(name).result();
+    assert.equal(failed.stopReason, "error");
+    assert.match(failed.errorMessage!, /compaction marker/);
+    assert.equal(request!, previous, "do not forward an unverified checkpoint");
+  }
+
+  // A checkpoint-only replay frame must survive both zero-turn history ingestion
+  // and a later warm turn, when only the new user frame goes through stdin.
+  const input = {
+    sessionId: "checkpoint-replay", model: model.id, systemPrompt: "test", manifest: [], extraBody: {},
+    env: { PI_CLAUDE_CODE_COMMAND: executable }, timeoutMs: 5000,
+  };
+  t.after(() => closeClaudeProcesses(input.sessionId));
+  const frames: NativeFrame[] = [
+    { type: "user", message: { role: "user", content: [block] }, shouldQuery: false },
+    { type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "kept" }] } },
+    { type: "user", message: { role: "user", content: [{ type: "text", text: "next" }] } },
+  ];
+  const first = await runClaudeRequest({ ...input, frames });
+  const count = launches.mock.callCount();
+  assert.deepEqual(frames[0].message.content, [block]);
+  assert.deepEqual(request!.messages[0].content, [block]);
+  await runClaudeRequest({ ...input, frames: [
+    frames[0], frames[1], { ...frames[2], shouldQuery: false },
+    { type: "assistant", message: { role: "assistant", content: first.message.content } },
+    { type: "user", message: { role: "user", content: [{ type: "text", text: "again" }] } },
+  ] });
+  assert.deepEqual(request!.messages[0].content, [block]);
+  assert.equal(request!.messages.length, 5);
+  assert.equal(launches.mock.callCount(), count, "reuse the warm worker");
 
   for (const name of ["unsigned", "incomplete", "duplicate", "failure", "overage", "overage-unsigned", "overage-exit"]) {
     const rejected = await run(name).result();

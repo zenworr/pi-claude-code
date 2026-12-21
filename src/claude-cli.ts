@@ -1001,6 +1001,7 @@ export function rewriteInitialRequest(
   frames: NativeFrame[],
   initialSystemMessages: unknown[] | undefined,
   nativeSystemInjections?: NativeSystemInjection[],
+  compactionMarker?: string,
 ): Buffer {
   const payload = JSON.parse(body.toString("utf8")) as {
     messages?: NativeRequestMessage[];
@@ -1014,6 +1015,14 @@ export function rewriteInitialRequest(
   }
   if (first?.role !== "user" || !Array.isArray(first.content)) {
     throw new Error("Claude Code request is missing its initial user message");
+  }
+  if (compactionMarker) {
+    const matches = first.content.filter((b) => b?.type === "text" && b.text === compactionMarker);
+    if (matches.length !== 1 || first.content.some((b) => b?.type === "compaction")) {
+      throw new Error("Claude Code request has a missing or ambiguous compaction marker");
+    }
+    // Match only this slot. The ordinary alignment below copies Pi's signed block verbatim.
+    matches[0].type = "compaction";
   }
   if (messages) restoreCanonicalUserContent(messages, frames);
 
@@ -1121,6 +1130,7 @@ class ClaudeProcess {
   lastUsed = this.createdAt;
 
   private tipHash?: string;
+  private compactionMarker?: string;
   private expiryTimer?: NodeJS.Timeout;
   private closed = false;
   private delivered = false;
@@ -1303,9 +1313,21 @@ class ClaudeProcess {
       if (event.type === "message_stop") sawMessageStop = true;
       input.onEvent?.(event);
     };
+    // Claude Code 2.1.354 strips compaction blocks from stdin. Send a unique text
+    // marker instead. Warm turns replay that same marker from the CLI's history.
+    const first = input.frames[0];
+    const head = first?.message.content[0];
+    let wireFirst = first;
+    if (!continuation && first?.type === "user" && isBlock(head) && head.type === "compaction") {
+      this.compactionMarker = randomUUID();
+      const content = [{ type: "text", text: this.compactionMarker }, ...first.message.content.slice(1)];
+      wireFirst = { ...first, message: { ...first.message, content } };
+    }
     this.relay.beginTurn(
       deliver,
-      (body) => rewriteInitialRequest(body, input.frames, input.initialSystemMessages, input.nativeSystemInjections),
+      (body) => rewriteInitialRequest(
+        body, input.frames, input.initialSystemMessages, input.nativeSystemInjections, this.compactionMarker,
+      ),
       input.betas,
     );
 
@@ -1323,7 +1345,7 @@ class ClaudeProcess {
     try {
       const frames = continuation ? input.frames.slice(-1) : input.frames;
       for (const frame of frames) {
-        const uuid = await writeFrame(this.child, frame);
+        const uuid = await writeFrame(this.child, frame === first ? wireFirst : frame);
         if (frame.shouldQuery === false) {
           for (;;) {
             const event = await this.queue.next(input.signal, this.timeoutMs);
