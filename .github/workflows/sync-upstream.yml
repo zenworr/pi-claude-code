@@ -1,0 +1,89 @@
+name: Sync upstream
+
+on:
+  schedule:
+    - cron: "47 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+env:
+  SOURCE: https://github.com/earendil-works/pi-claude-code.git
+  BRANCH: main
+  GIT_COMMITTER_NAME: github-actions[bot]
+  GIT_COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
+
+jobs:
+  candidate:
+    if: github.repository == 'zenworr/pi-claude-code' && github.ref == 'refs/heads/pi-package'
+    runs-on: ubuntu-latest
+    outputs:
+      upstream: ${{ steps.rebase.outputs.upstream }}
+      tree: ${{ steps.rebase.outputs.tree }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - &rebase
+        name: Rebase the fork, stopping on conflicts or workflow changes
+        id: rebase
+        run: |
+          git fetch --no-tags "$SOURCE" "$BRANCH"
+          upstream=$(git rev-parse FETCH_HEAD)
+          if git merge-base --is-ancestor "$upstream" HEAD; then
+            echo "Already includes $upstream"
+            exit 0
+          fi
+          if test -n "$(git rev-list -1 --merges "$upstream..HEAD")"; then
+            echo '::error::Rebase the fork manually to preserve its merge resolutions.'
+            exit 1
+          fi
+          git rebase "$upstream"
+          git diff --exit-code "$GITHUB_SHA" HEAD -- .github/workflows/
+          echo "upstream=$upstream" >> "$GITHUB_OUTPUT"
+          echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        if: steps.rebase.outputs.upstream
+        with:
+          node-version: 24
+      - name: Verify the rebased provider on pinned and current Pi
+        if: steps.rebase.outputs.upstream
+        run: |
+          npm ci
+          npm run check
+          npm test
+          npm install --no-save @earendil-works/pi-{coding-agent,ai}@latest
+          npm run check
+          npm test
+
+  publish:
+    needs: candidate
+    if: needs.candidate.outputs.upstream
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      # Reproduce the rebase without installing or running candidate code here.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - *rebase
+      - name: Publish only the tested tree if neither branch moved
+        env:
+          UPSTREAM: ${{ needs.candidate.outputs.upstream }}
+          TREE: ${{ needs.candidate.outputs.tree }}
+        run: |
+          test "$(git rev-parse FETCH_HEAD)" = "$UPSTREAM"
+          test "$(git rev-parse 'HEAD^{tree}')" = "$TREE"
+          git push --force-with-lease="refs/heads/pi-package:$GITHUB_SHA" origin HEAD:refs/heads/pi-package
+      - name: Run CI on the published branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run ci.yml --ref pi-package
